@@ -1,0 +1,14 @@
+{
+  "name": "flop-health-monitor",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Independent FLOP Devnet health monitor with optional Telegram alerts",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check src/monitor.mjs && node --check src/core.mjs",
+    "once": "node src/monitor.mjs --once",
+    "dry-run": "node src/monitor.mjs --dry-run"
+  }
+}
