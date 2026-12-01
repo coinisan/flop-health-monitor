@@ -71,6 +71,8 @@ Treat its block hash and height as candidates. Require the returned transaction 
 4. `system.ExtrinsicSuccess` and the expected `balances.Transfer` belong to that same `ApplyExtrinsic` index.
 5. The transfer sender, recipient, and raw amount match the expected payment. Reject failure events or an unexpected amount paid to that recipient.
 
+A local full node can discard old state. During this review, an earlier verified reference transaction later returned `State already discarded`; a fresh reference transaction still passed. That means historical verification is unavailable on that node, not that the payment failed. Preserve verified evidence promptly and use an appropriate archival source when historical state is required; keep the canonical and finalized checks.
+
 Starter grants can arrive inside a batch. Inspect the transfer events rather than assuming that the top-level extrinsic is a single transfer or that an account's indexed `txCount` proves funding history.
 
 Keep successful receipt evidence separately from later error responses. Version a receipt cache and bind it to the network, parties, transaction, block, and amount; a previous ten-FLOP result must not bypass a new one-FLOP check.
