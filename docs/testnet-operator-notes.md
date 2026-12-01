@@ -47,9 +47,25 @@ Preserve the original signed claim, nonce, and payload checksum when the outcome
 
 The SDK distinguishes a structured refusal from an unknown outcome. Do not classify every message containing the word "busy" as the same result, or rotate the nonce merely because a timeout elapsed.
 
-If using a bounded reconciliation helper, persist its attempt limit and deadline across restarts. Honor a longer server-requested delay, read HTTP header names case-insensitively, and stop on unexpected responses or changed claim identity. These notes provide no unattended retry loop.
+### Latest attempt and original claim
+
+Track the latest request result separately from the original claim's unresolved history. A later structured `faucet_busy` response saying that this attempt did not reach the faucet does not establish what happened to an earlier request with the same nonce that returned a bare 503, timed out, or lost its response. The latest attempt can be refused before submission while the earlier outcome remains unknown.
+
+Keep the original claim unresolved until its payment is independently verified or the service provides an explicit, nonce-scoped final outcome that accounts for the earlier attempts. Zero finalized balance, a newly open `/limits` preview, or generic higher-nonce guidance does not prove that an earlier request cannot still be pending.
+
+A [dated same-body response comparison](https://github.com/flop-labs/network/issues/2374#issuecomment-7311007717) records this distinction on 1 December 2026. It asks whether the structured refusal resolves the durable original record; it does not establish a nonce-rotation fix.
 
 A response can remain ambiguous even when a payment later appears on chain. Conversely, an explorer lookup returning 404 does not prove the claim will never be paid.
+
+### Durable reconciliation checkpoints
+
+If using a bounded reconciliation helper, persist its attempt limit and deadline across restarts. Honor a longer server-requested delay, read HTTP header names case-insensitively, and stop on unexpected responses or changed claim identity. These notes provide no unattended retry loop.
+
+Hold the account-wide lock while recording an attempt and sending its request. For a mutable checkpoint on Linux, write a private temporary file in the destination directory, flush and fsync that file, atomically replace the checkpoint, then fsync its parent directory **before** continuing to the POST.
+
+Atomic replacement prevents readers from seeing a partial file; it does not by itself make the renamed directory entry durable across a crash. If any required persistence step fails, stop before another request and retain the available evidence for reconciliation. Restart must not silently restore an exhausted attempt budget.
+
+These replacement steps concern mutable checkpoints. An existing payment intent remains a blocking recovery record and must not be overwritten or removed to permit another purchase.
 
 ## Verify a funding receipt
 
