@@ -4,6 +4,12 @@ An **unofficial**, dependency-free FLOP Devnet health monitor, developed by Coin
 
 **This is a network monitor, not a validator, miner, or paid inference agent.** It does not earn rewards or establish eligibility for airdrops.
 
+## Testnet operator notes
+
+[Read the dated Testnet operator notes](docs/testnet-operator-notes.md) for claim reconciliation, finalized payment verification, and miner activation checks.
+
+The v0.1.0 runner retains Devnet assumptions. These notes do not add Testnet support to the runner.
+
 ## Features
 
 - Five-minute macOS `launchd` schedule with an idempotent, reversible installation script.
