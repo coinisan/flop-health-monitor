@@ -53,7 +53,7 @@ const max = (a, b) => a > b ? a : b;
 const same = (a, b) => u8aToHex(a) === u8aToHex(b);
 const bare32 = x => { assert.match(x, /^[0-9a-f]{64}$/); return hexToU8a('0x' + x); };
 const stateDir = opt['state-dir'];
-let api, pair, intentWritten = false, savedIntent;
+let api, pair, intentWritten = false, savedIntent, preparedSubmission;
 
 function privateStat(st, directory = false) {
   assert(directory ? st.isDirectory() : st.isFile(), 'Expected a regular private path');
@@ -179,6 +179,148 @@ async function quoteGate(method, args, ready) {
     eligible: floor <= P.escrow && planned <= P.preflightCeiling && free >= required,
     feeLimit: 'Preflight quote only; SDK recovery fees and inclusion-time fee drift are not hard-capped' };
 }
+// BEGIN ORIGINAL_FORCE_OPEN_RECOVERY
+// One read-only reconciliation pass after one uncertain submission. It never
+// submits, switches RPCs, replaces the intent, or treats channel presence as proof.
+async function reconcileOriginalForceOpen(cause, originalOpen, channelIdV1) {
+  assert(intentWritten && savedIntent && preparedSubmission, 'No durable original submission witness');
+  assert.match(cause.txHash ?? '', /^0x[0-9a-f]{64}$/, 'Unknown original transaction hash');
+  const intent = savedIntent, submission = preparedSubmission;
+  assert.equal(intent.genesisHash, P.genesis);
+  assert(cc.sameSessionAccount(intent.agent, opt.agent));
+  assert(cc.sameSessionAccount(intent.miner, originalOpen.miner));
+  assert.equal(intent.nonce, originalOpen.nonce.toString());
+  for (const name of ['modelHash', 'measuredRoot', 'decodePolicyHash'])
+    assert.equal(intent[name], u8aToHex(originalOpen[name]), 'Original intent identity differs');
+  assert.equal(BigInt(intent.escrow), originalOpen.escrow);
+  assert.equal(BigInt(intent.maxDuration), originalOpen.maxDuration);
+  assert.equal(intent.precision, originalOpen.precision);
+  const preparedId = channelIdV1(hexToU8a(P.genesis), decodeAddress(intent.agent),
+    decodeAddress(intent.miner), originalOpen.nonce);
+  assert.equal(u8aToHex(preparedId), intent.channelId, 'Original channel identifier differs');
+  const [method, args] = cc.forceOpenCall(originalOpen);
+  assert.equal(method, 'forceOpen');
+  const expectedCall = api.tx.computeChannel[method](...args).method.toHex();
+  assert.equal(expectedCall, submission.callHex, 'Original submitted call differs');
+  const firstBlock = BigInt(submission.finalizedBlock) + 1n;
+  const deadline = performance.now() + 60_000;
+  const bounded = async operation => {
+    const remaining = deadline - performance.now();
+    assert(remaining > 0, 'Original-open reconciliation deadline exceeded');
+    let timer;
+    try {
+      const result = await Promise.race([operation(), new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Original-open reconciliation deadline exceeded')), remaining);
+      })]);
+      assert(performance.now() < deadline, 'Original-open reconciliation deadline exceeded');
+      return result;
+    } finally { clearTimeout(timer); }
+  };
+  const hex = value => typeof value === 'string' ? value : value.toHex();
+  const freshView = async () => {
+    assert.equal(api.genesisHash.toHex(), P.genesis);
+    const head = await bounded(() => api.rpc.chain.getFinalizedHead());
+    const header = await bounded(() => api.rpc.chain.getHeader(head));
+    const at = await bounded(() => api.at(head));
+    assert.equal(at.runtimeVersion.specVersion.toNumber(), 1014042);
+    assert.equal(at.runtimeVersion.transactionVersion.toNumber(), 2);
+    await bounded(() => cc.assertFinalizedHeadFresh(api, head));
+    return { head, at, block: BigInt(header.number.toString()) };
+  };
+  const initial = await freshView();
+  assert(initial.block >= firstBlock, 'No later finalized block available');
+  assert(initial.block - firstBlock < 256n, 'Original transaction exceeds bounded local scan');
+  let found;
+  // Block bodies first; historical state is queried only for the exact hash match.
+  for (let height = firstBlock; height <= initial.block; height++) {
+    const hash = await bounded(() => api.rpc.chain.getBlockHash(height));
+    const signed = await bounded(() => api.rpc.chain.getBlock(hash));
+    assert.equal(BigInt(signed.block.header.number.toString()), height);
+    assert.equal(signed.block.header.hash.toHex(), hex(hash), 'Noncanonical block body');
+    const matches = signed.block.extrinsics.map((tx, index) => ({ tx, index }))
+      .filter(({ tx }) => tx.hash.toHex() === cause.txHash);
+    assert(matches.length <= 1, 'Ambiguous original transaction');
+    if (matches.length) { found = { ...matches[0], hash, height }; break; }
+  }
+  assert(found, 'Original transaction absent from bounded finalized history');
+  const { tx, index, hash, height } = found;
+  assert(tx.isSigned && cc.sameSessionAccount(tx.signer.toString(), intent.agent), 'Original payer differs');
+  assert.equal(tx.method.section, 'computeChannel'); assert.equal(tx.method.method, 'forceOpen');
+  assert.equal(tx.method.toHex(), submission.callHex, 'Finalized call differs from durable submission');
+  const historical = await bounded(() => api.at(hash));
+  assert.equal(historical.runtimeVersion.specVersion.toNumber(), 1014042);
+  assert.equal(historical.runtimeVersion.transactionVersion.toNumber(), 2);
+  const events = await bounded(() => historical.query.system.events());
+  const phaseEvents = events.filter(row => row.phase.isApplyExtrinsic && row.phase.asApplyExtrinsic.toNumber() === index);
+  assert.equal(phaseEvents.filter(({ event }) => event.section === 'system' && event.method === 'ExtrinsicSuccess').length, 1,
+    'Exact original transaction has no finalized success');
+  assert(!phaseEvents.some(({ event }) => event.section === 'system' && event.method === 'ExtrinsicFailed'),
+    'Exact original transaction failed');
+  const requested = phaseEvents.filter(({ event }) => event.section === 'computeChannel' && event.method === 'ForceOpenRequested');
+  assert.equal(requested.length, 1, 'Exact original force-open event missing or ambiguous');
+  const event = requested[0].event;
+  const names = event.data.names?.length ? event.data.names : event.meta.fields.map(field =>
+    field.name.isSome ? field.name.unwrap().toString() : '');
+  assert.equal(names.length, event.data.length);
+  const fields = new Map();
+  names.forEach((name, i) => {
+    const key = String(name).replace(/_/g, '').toLowerCase();
+    assert(key && !fields.has(key), 'Ambiguous force-open event metadata'); fields.set(key, event.data[i]);
+  });
+  assert.equal(hex(fields.get('channelid')), intent.channelId, 'Finalized event names another channel');
+  assert.equal(BigInt(fields.get('escrow').toString()), originalOpen.escrow);
+  const ackDeadline = BigInt(fields.get('ackdeadline').toString());
+  assert(ackDeadline > height, 'Invalid original acknowledgement deadline');
+  const latest = await freshView();
+  assert(latest.block >= height);
+  assert.equal(hex(await bounded(() => api.rpc.chain.getBlockHash(height))), hex(hash), 'Original block is no longer canonical');
+  const raw = await bounded(() => latest.at.query.computeChannel.channels(preparedId));
+  assert(raw.isSome, 'Original finalized channel absent');
+  const channel = raw.unwrap();
+  assert(['PendingAck', 'Open'].includes(channel.state.type), 'Original channel is no longer resumable');
+  assert(cc.sameSessionAccount(channel.agent.toString(), intent.agent), 'Finalized channel payer differs');
+  assert(cc.sameSessionAccount(channel.miner.toString(), originalOpen.miner), 'Finalized channel miner differs');
+  for (const name of ['agentKey', 'modelHash', 'measuredRoot'])
+    assert.equal(hex(channel[name]), u8aToHex(originalOpen[name]), 'Finalized channel identity differs');
+  const policy = await bounded(() => latest.at.query.computeChannel.channelDecodePolicies(preparedId));
+  assert(policy.isSome && hex(policy.unwrap()) === intent.decodePolicyHash, 'Finalized channel policy differs');
+  assert.equal(originalOpen.precision, 2); assert.equal(channel.precision.toString(), 'BF16');
+  assert.equal(BigInt(channel.escrow.toString()), originalOpen.escrow);
+  assert.equal(BigInt(channel.nonce.toString()), originalOpen.nonce);
+  assert.equal(BigInt(channel.sla.maxTurns.toString()), BigInt(originalOpen.maxTurns));
+  assert.equal(BigInt(channel.sla.maxDuration.toString()), originalOpen.maxDuration);
+  assert.equal(BigInt(channel.sla.reattestEvery.toString()), BigInt(originalOpen.reattestEvery));
+  const openedAt = BigInt(channel.openedAt.toString());
+  assert(openedAt >= 0n && openedAt <= latest.block, 'Invalid finalized channel opening height');
+  assert(channel.state.type === 'PendingAck' ? latest.block <= ackDeadline : latest.block <= openedAt + originalOpen.maxDuration,
+    'Original channel deadline has expired');
+  await bounded(() => persistNew('open-reconciled.json', {
+    schema: 'coinisan.flop.single-turn.open-reconciled.v1', confirmedAt: new Date().toISOString(),
+    genesisHash: P.genesis, channelId: intent.channelId, txHash: cause.txHash,
+    blockHash: hex(hash), block: height.toString(), extrinsicIndex: index,
+    callHex: submission.callHex, ackDeadline: ackDeadline.toString(),
+    verifiedAtBlock: latest.block.toString(), state: channel.state.type,
+  }));
+  // A slow durable write must not turn an old finalized observation into a fresh proof.
+  await bounded(() => cc.assertFinalizedHeadFresh(api, latest.head));
+  return { channelId: preparedId, ackDeadline, escrow: originalOpen.escrow, txHash: cause.txHash };
+}
+function withOriginalForceOpenRecovery(runtime, TransactionUnconfirmedError, channelIdV1) {
+  const original = runtime.chain.forceOpen.bind(runtime.chain);
+  let called = false;
+  runtime.chain.forceOpen = async open => {
+    assert(!called, 'Only the original force-open submission is permitted'); called = true;
+    assert(intentWritten, 'Original intent was not durably saved');
+    try { return await original(open); }
+    catch (cause) {
+      if (!(cause instanceof TransactionUnconfirmedError)) throw cause;
+      return reconcileOriginalForceOpen(cause, open, channelIdV1);
+    }
+  };
+  return runtime;
+}
+// END ORIGINAL_FORCE_OPEN_RECOVERY
+
 async function unlockExisting() {
   assert(opt.keystore && opt['password-file'], '--execute requires existing keystore and password-file paths');
   const encoded = await readPrivate(opt.keystore);
@@ -233,12 +375,14 @@ try {
       const chat = { version: 'flop.chat-turn.v2', model: P.model, max_tokens: P.tokens,
         messages: [{ role: 'user', content: 'A service accepted a paid request but disconnected before replying. Explain how its client should use a durable request ID, finalized state and a receipt to recover without buying the same work twice. Give three short practical steps.' }] };
       cc.validateChatTurnEnvelope(chat); cc.encodeChatTurnEnvelope(chat);
-      const result = await runDirectSession({ api, signer: pair, miner: P.miner, endpoint: P.endpoint,
+      const sessionOptions = { api, signer: pair, miner: P.miner, endpoint: P.endpoint,
         model: P.model, chat, maxTokens: P.tokens, maxDurationSeconds: P.seconds, maxFlop: P.escrow, via: 'force',
         beforeOpen: async (method, args) => {
           assert(!await existingIntent(), 'Existing intent blocks another open');
           const gate = await quoteGate(method, args, ready);
           assert(gate.eligible, 'Fresh funding/floor/budget gate failed');
+          preparedSubmission = Object.freeze({ finalizedBlock: gate.block,
+            callHex: api.tx.computeChannel[method](...args).method.toHex() });
         },
         onPrepared: async intent => {
           assert.equal(intent.version, 1); assert.equal(intent.genesisHash, P.genesis);
@@ -248,7 +392,7 @@ try {
           savedIntent = intent;
           await persistNew('intent.json', { schema: 'coinisan.flop.single-turn.intent.v1',
             createdAt: new Date().toISOString(), intent, chat,
-            readiness: cc.encodeJournalValue(ready.evidence), preflight: initial,
+            readiness: cc.encodeJournalValue(ready.evidence), preflight: initial, submission: preparedSubmission,
             operatorException: initial.operatorException });
           intentWritten = true; // SDK awaits this callback BEFORE forceOpen submission.
         },
@@ -258,7 +402,12 @@ try {
           await persistNew('verified.json', { schema: 'coinisan.flop.single-turn.verified.v1',
             channelId: savedIntent.channelId, receipt: cc.encodeJournalValue(receipt), claim: cc.encodeJournalValue(claim) });
         },
-      });
+      };
+      const { createDirectSessionRuntime } = await import(new URL('compute-channel/direct-session-chain.js', import.meta.resolve('@flop-labs/sdk')));
+      const { TransactionUnconfirmedError } = await import(new URL('watch-transaction.js', import.meta.resolve('@flop-labs/sdk')));
+      const { channelIdV1 } = await import(new URL('compute-channel/transcript.js', import.meta.resolve('@flop-labs/sdk')));
+      const runtime = withOriginalForceOpenRecovery(await createDirectSessionRuntime(sessionOptions), TransactionUnconfirmedError, channelIdV1);
+      const result = await runDirectSession(sessionOptions, runtime);
       await persistNew('result.json', { schema: 'coinisan.flop.single-turn.result.v1',
         result: cc.encodeJournalValue(result) });
       say({ status: result.settlement.cooperative ? 'COOPERATIVE_RESULT_RECORDED' : 'FORCE_SETTLEMENT_POSTED_REQUIRES_FINALIZATION',

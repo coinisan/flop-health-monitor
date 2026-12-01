@@ -117,3 +117,70 @@ proof of voucher earnings. Verify the actual finalized settlement and voucher
 balance increase independently.
 
 Related operator notes: [Testnet operating notes](../../docs/testnet-operator-notes.md).
+
+## Recovering a lost force-open confirmation
+
+A transaction watcher can lose confirmation after the original force-open has
+finalized. The [community investigation by vibeman247](https://gist.github.com/vibeman247/5366c384b79ff8a8f907ec137516b2d4)
+prompted a comparison with the installed SDK 0.14.0. This wrapper now reconciles
+that original submission within the same running invocation before returning to
+the SDK acknowledgement and receipt flow.
+
+The original force-open is submitted once. Only the installed
+`TransactionUnconfirmedError` enters this path; an explicit finalized failure
+still stops. The durable intent also records the fresh pre-submission finalized
+height and exact encoded call. One read-only pass inspects at most 256 local block
+bodies within 60 seconds. It reads historical events only after locating the
+original transaction hash.
+
+Continuation requires the exact signed payer and call, same-phase
+`ExtrinsicSuccess` and `ForceOpenRequested`, matching live channel identity,
+session key, nonce, model, policy, escrow and SLA, and pinned runtime/freshness.
+The event supplies the real acknowledgement deadline. Missing or pruned history,
+expired channels and mismatched evidence leave the existing intent for review.
+No replacement transaction is submitted.
+
+The wrapper fsyncs `open-reconciled.json` and its directory before returning to
+the stock SDK, then checks finalized freshness again. The record contains public
+transaction evidence, not the private session seed. Existing receipt persistence
+before payment ACK, the single-purchase marker, local RPC, miner authorization
+and 0.35 FLOP scope remain in effect. This is not a restart recovery command.
+
+### Focused validation
+
+- 60 offline behavioral cases cover successful original-transaction continuation,
+  exact identity/event binding, known failure, stale or pruned state, deadline
+  bounds, single submission and persistence faults.
+- Four independent integration cases execute the installed SDK's session flow,
+  watcher error classes and force-open argument builder with mocked cryptography,
+  chain, transport and persistence. They verify intent -> reconciliation evidence
+  -> verified receipt -> ACK, plus three refusal paths before HTTP/inference.
+- The existing 36 onboarding guard cases were rerun against this revision.
+- The actual server's SDK imports and channel-ID/error-class interface passed a
+  separate check with networking disabled and no wallet mounted.
+
+Run the portable tests from this directory:
+
+```sh
+node original-open-recovery.test.mjs
+node independent-sdk-flow-test.mjs ./agent-one-turn.mjs /path/to/installed/sdk/dist
+```
+
+The second command can omit the SDK path when `@flop-labs/sdk` is installed and
+resolvable locally. These are offline checks; no test signs a real transaction,
+buys inference or proves a voucher increase.
+
+### Live dry-run evidence for this revision
+
+On 2026-12-01, the staged revision passed the wallet-free public preflight at
+finalized block **535266**: signed no201 readiness, identity, admission, capacity,
+runtime and fee/floor checks succeeded. It remained ineligible to spend because
+the Agent's free balance was **0**. The force floor was
+0.017807539682118 FLOP and the quoted balance requirement including reserve was
+0.409163078361501097 FLOP. These are observations, not a future price guarantee.
+
+An earlier staged attempt stopped on the unchanged 16-second finalized-head
+freshness guard (observed age 20.751 seconds). A subsequent diagnostic showed
+5.93 seconds, eight peers and no syncing; the second dry run above then passed.
+The freshness limit and RPC were not changed. No wallet was mounted, no channel
+intent was created, and no transaction or inference request was submitted.
