@@ -14,6 +14,13 @@ pass. A live host-lock contention check refused a second launcher with exit 75.
 Five isolated marker tests also confirmed that existing intent contents are not
 opened or read in dry mode.
 
+A later dry run of this onboarding revision on the same date, at finalized block
+513672, verified the current 3.5 FLOP signed regular offer as identity evidence and
+applied the separately authorized 0.35 FLOP force-session scope. The Agent was still
+unfunded: eligible=false, with no intent or channel created. The revision also
+passed 36 pure-mock checks covering the scope boundaries, retained signature/proof
+guards and persistence ordering; those tests did not access a wallet or network.
+
 These checks do not prove wallet unlock, force acknowledgement, paid inference,
 cooperative/force settlement or a voucher increase. Those still need a real,
 funded run and independent finalized-chain verification.
@@ -30,6 +37,26 @@ funded run and independent finalized-chain verification.
 
 Do not commit a keystore, password file, signed faucet body or session state.
 The stored intent contains a private session seed, even though its channel ID is public.
+
+## Operator-authorized first-grant exception
+
+On 2026-12-01 at 07:12 UTC, the no201 operator [confirmed the one-off onboarding
+exception for Coinisan](https://github.com/flop-labs/network/issues/1884#issuecomment-7303762199).
+The 3.5 FLOP minimum applies to regular on-demand offers. The operator separately
+welcomed one short first-grant force session below 0.5 FLOP escrow on no201:
+1200 blocks, one turn and at most 128 output tokens.
+
+This revision binds that exception to the existing Coinisan Agent
+`5En7nx4nCjs7LZQkxh2Y3q52DbMvXCWftNP2K13rJsTgtyo6`, the specific no201 account,
+endpoint and Qwen3-1.7B model. It does not accept or submit the 3.5 FLOP regular
+offer; that signed offer still binds the miner/enclave identity. The real force
+floor, fresh capacity, fees and balance must pass independently. The authorization
+reference is retained in the preflight result and private intent.
+
+Before execution, the operator must independently confirm the first 1 FLOP grant
+and that this Agent has no previous paid channel or voucher gain. This remains an
+external execution gate; the wrapper alone does not establish grant provenance.
+Other deployments need their own current permission and scope review.
 
 ## Durable order
 
@@ -63,10 +90,15 @@ faucet request, new wallet or claim-nonce change is implemented here.
 
 ## Budget meaning
 
-This reference proposes one real v2 chat turn, 128 output tokens, 1200 seconds and
-0.3 test FLOP escrow. At the observed dry-run block, the force floor was
-0.285119047612296 FLOP, the opening quote was 0.008436141525 FLOP, and the
-free-balance requirement including a 0.05 reserve was 0.358436141525 FLOP.
+This revision proposes one real v2 chat turn, 128 output tokens, 1200 seconds
+(which must equal 1200 blocks at the pinned runtime) and 0.35 test FLOP escrow.
+At dry-run block 513672, the force floor was 0.285119047612296 FLOP, the opening
+quote was 0.008656889133392249 FLOP, and the free-balance requirement including a
+0.05 reserve was 0.408656889133392249 FLOP.
+
+For historical comparison, the earlier block 490356 dry run used 0.3 FLOP escrow,
+a 0.008436141525 FLOP opening quote and a 0.358436141525 FLOP balance requirement.
+Those earlier figures are not the current revision's execution budget.
 
 All values must be recalculated immediately before opening. The 0.5 FLOP gate is
 a **preflight ceiling**, not a hard cap on inclusion-time or SDK recovery fees.

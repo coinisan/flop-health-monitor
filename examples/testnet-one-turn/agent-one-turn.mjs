@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Reference implementation: source-reviewed and dry-tested; paid execution untested.
+/** One-off onboarding revision: source/dry validation only; paid execution untested.
  * Default: read-only public preflight; does not read/unlock the wallet or write state.
  * --execute: one SDK force session, only after fresh funding/budget/readiness gates.
  * HOST LAUNCHER MUST HOLD THE SAME PERSISTENT WALLET LOCK for the whole process.
@@ -29,10 +29,18 @@ const P = Object.freeze({
   endpoint: 'https://no201.flopnode202.shop', model: 'qwen/qwen3-1.7b',
   modelHash: '0x263622e42364eb7f21c7442027822c67cb37bb424232eff0803a0e9394e7d087',
   policyHash: '0x863c99fbfccf08487842655a10f1994e3c5f1f6f70f0fc9370285d7f912d8d9f',
-  escrow: 300_000_000_000_000_000n,
+  escrow: 350_000_000_000_000_000n,
   recoveryReserve: 50_000_000_000_000_000n,
   preflightCeiling: 500_000_000_000_000_000n,
   seconds: 1200, tokens: 128,
+});
+const ONBOARDING = Object.freeze({
+  agent: '5En7nx4nCjs7LZQkxh2Y3q52DbMvXCWftNP2K13rJsTgtyo6',
+  miner: '5CuBAL9iwTyt15ZQA61oL9de2wZHzTmyCXTDkUjKhMdEhkvQ',
+  endpoint: 'https://no201.flopnode202.shop', model: 'qwen/qwen3-1.7b',
+  durationBlocks: 1200n, maxTurns: 1, maxTokens: 128,
+  maxEscrowExclusive: 500_000_000_000_000_000n,
+  authorizationUrl: 'https://github.com/flop-labs/network/issues/1884#issuecomment-7303762199',
 });
 const { values: opt } = parseArgs({ strict: true, allowPositionals: false, options: {
   execute: { type: 'boolean', default: false }, agent: { type: 'string' },
@@ -83,6 +91,17 @@ async function existingIntent() {
   // Presence alone blocks; dry mode never reads the private session seed.
   return { exists: true };
 }
+function assertOnboardingScope({ agent, method, miner, endpoint, model, escrow, duration, maxTurns, maxTokens }) {
+  assert(cc.sameSessionAccount(agent, ONBOARDING.agent), 'First-grant exception is scoped to the Coinisan Agent');
+  assert.equal(method, 'forceOpen', 'First-grant exception permits force-open only');
+  assert(cc.sameSessionAccount(miner, ONBOARDING.miner), 'First-grant exception is scoped to no201');
+  assert.equal(endpoint, ONBOARDING.endpoint); assert.equal(model, ONBOARDING.model);
+  assert(escrow > 0n && escrow < ONBOARDING.maxEscrowExclusive, 'First-grant force escrow must be below 0.5 FLOP');
+  assert.equal(duration, ONBOARDING.durationBlocks, 'First-grant force duration must be 1200 blocks');
+  assert.equal(maxTurns, ONBOARDING.maxTurns, 'First-grant exception permits one turn');
+  assert(Number.isSafeInteger(maxTokens) && maxTokens > 0 && maxTokens <= ONBOARDING.maxTokens,
+    'First-grant exception permits at most 128 output tokens');
+}
 async function readiness() {
   const ro = await cc.createLongSessionRuntime({ api, miner: P.miner, endpoint: P.endpoint, turnTimeoutSeconds: 60 });
   const [signed] = await ro.requestOffer();
@@ -91,7 +110,9 @@ async function readiness() {
   assert(cc.sameSessionAccount(o.miner, P.miner));
   assert.equal(u8aToHex(o.modelHash), P.modelHash); assert.equal(o.precision, 2);
   assert(!o.forward && o.feeProfile === await ro.offerFeeProfile());
-  assert(o.minEscrow >= 0n && o.minEscrow <= P.escrow, 'Signed offer minimum exceeds the escrow');
+  // This offer binds the miner/enclave identity; it is not accepted as the force-session price.
+  // The separate operator-authorized first-grant scope is checked against the actual force-open.
+  assert(o.minEscrow >= 0n, 'Signed offer minimum must be nonnegative');
   assert(o.expiry > block + cc.CAPACITY_INCLUSION_MARGIN_BLOCKS);
   assert(cc.verify(decodeAddress(P.miner), cc.sessionOfferMessage(api.genesisHash.toU8a(), o), signed.minerSignature));
   assert.equal(await ro.offerNonceUsed(P.miner, o.nonce), false);
@@ -127,6 +148,8 @@ async function quoteGate(method, args, ready) {
   assert(same(args[2], ready.identity.measuredRoot)); assert(same(args[3], ready.identity.decodePolicyHash));
   assert.equal(args[4], 2); assert.equal(BigInt(args[7]), P.escrow);
   assert.equal(BigInt(args[6].max_duration), duration); assert.equal(args[6].max_turns, 1); assert.equal(args[6].reattest_every, 1);
+  assertOnboardingScope({ agent: opt.agent, method, miner: args[0], endpoint: P.endpoint, model: P.model,
+    escrow: BigInt(args[7]), duration, maxTurns: args[6].max_turns, maxTokens: P.tokens });
   const [capacity, account] = await Promise.all([
     cc.readMinerCapacity(api, P.miner, head), at.query.system.account(opt.agent),
     ready.ro.assertMinerAdmitted(P.miner), ready.ro.assertModelIdentity(ready.identity),
@@ -151,6 +174,8 @@ async function quoteGate(method, args, ready) {
   const planned = P.escrow + fee + P.recoveryReserve;
   return { block: header.number.toString(), duration, floor, openingFee: fee, requiredFreeWithReserve: required,
     currentFree: free, quotedPlanIncludingReserve: planned, preflightCeiling: P.preflightCeiling,
+    operatorException: { source: ONBOARDING.authorizationUrl, scope: 'one-off-first-grant-force' },
+    standingOfferMinEscrow: ready.evidence.signedOffer.offer.minEscrow,
     eligible: floor <= P.escrow && planned <= P.preflightCeiling && free >= required,
     feeLimit: 'Preflight quote only; SDK recovery fees and inclusion-time fee drift are not hard-capped' };
 }
@@ -223,7 +248,8 @@ try {
           savedIntent = intent;
           await persistNew('intent.json', { schema: 'coinisan.flop.single-turn.intent.v1',
             createdAt: new Date().toISOString(), intent, chat,
-            readiness: cc.encodeJournalValue(ready.evidence), preflight: initial });
+            readiness: cc.encodeJournalValue(ready.evidence), preflight: initial,
+            operatorException: initial.operatorException });
           intentWritten = true; // SDK awaits this callback BEFORE forceOpen submission.
         },
         onVerified: async (receipt, claim) => {
